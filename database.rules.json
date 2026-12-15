@@ -1,0 +1,55 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "publicRooms": {
+      ".read": "auth != null",
+      "$roomCode": {
+        ".write": "auth != null && auth.uid === root.child('rooms').child($roomCode).child('ownerUid').val()"
+      }
+    },
+    "rooms": {
+      "$roomCode": {
+        ".read": "auth != null",
+        ".write": "auth != null && ((!data.exists() && newData.child('ownerUid').val() === auth.uid) || data.child('ownerUid').val() === auth.uid)",
+        "players": {
+          "$uid": {
+            ".write": "auth != null && (auth.uid === $uid || auth.uid === root.child('rooms').child($roomCode).child('ownerUid').val())",
+            "hp": {
+              ".write": "auth != null && root.child('rooms').child($roomCode).child('players').child(auth.uid).exists()"
+            }
+          }
+        },
+        "tagPlayer": {
+          ".write": "auth != null && root.child('rooms').child($roomCode).child('players').child(auth.uid).exists()"
+        },
+        "chat": {
+          "$messageId": {
+            ".write": "auth != null && (auth.uid === newData.child('uid').val() || auth.uid === root.child('rooms').child($roomCode).child('ownerUid').val())",
+            ".validate": "newData.hasChildren(['uid', 'name', 'text', 'at']) && newData.child('uid').val() === auth.uid && newData.child('text').isString() && newData.child('text').val().length <= 240"
+          }
+        },
+        ".validate": "newData.child('ownerUid').val() === data.child('ownerUid').val() || (!data.exists() && newData.child('ownerUid').val() === auth.uid)",
+        "modeState": {
+          ".write": "auth != null && root.child('rooms').child($roomCode).child('players').child(auth.uid).exists()"
+        }
+      }
+    },
+    "joinRequests": {
+      "$roomCode": {
+        ".read": "auth != null && auth.uid === root.child('rooms').child($roomCode).child('ownerUid').val()",
+        "$uid": {
+          ".write": "auth != null && ((auth.uid === $uid && root.child('rooms').child($roomCode).child('approveJoins').val() === true) || auth.uid === root.child('rooms').child($roomCode).child('ownerUid').val())"
+        }
+      }
+    },
+    "joinDecisions": {
+      "$roomCode": {
+        "$uid": {
+          ".read": "auth != null && (auth.uid === $uid || auth.uid === root.child('rooms').child($roomCode).child('ownerUid').val())",
+          ".write": "auth != null && auth.uid === root.child('rooms').child($roomCode).child('ownerUid').val()"
+        }
+      }
+    }
+  }
+}

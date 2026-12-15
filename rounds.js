@@ -1,4 +1,5 @@
 import { initializeApp, getApps } from "https://www.gstatic.com/firebasejs/12.4.0/firebase-app.js";
+import { getAuth, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/12.4.0/firebase-auth.js";
 import { getDatabase, ref, get, set, remove, onValue, runTransaction } from "https://www.gstatic.com/firebasejs/12.4.0/firebase-database.js";
 
 const firebaseConfig = {
@@ -13,6 +14,8 @@ const firebaseConfig = {
 
 const app = getApps()[0] || initializeApp(firebaseConfig);
 const db = getDatabase(app);
+const auth = getAuth(app);
+let authUid = auth.currentUser?.uid || null;
 
 const timeSelect = document.querySelector("#round-time");
 const roomInput = document.querySelector("#room-code");
@@ -23,18 +26,25 @@ const gameUI = document.querySelector("#game-ui");
 const deathMenu = document.querySelector("#death-menu");
 const roundTimer = document.querySelector("#round-timer");
 const scoreStatus = document.querySelector("#score-status");
-const createButton = document.querySelector("#create-room");
+const gameStatus = document.querySelector("#game-status");
 
 let room = null;
 let myId = null;
 let hostId = null;
 let duration = 60;
+let durationLoaded = false;
+let currentMode = "free-roam";
 let endsAt = null;
 let roundState = null;
 let deathCounted = false;
 let unsubscribers = [];
 let singleDeaths = 0;
 let singlePoints = 0;
+
+onAuthStateChanged(auth, user => {
+  authUid = user?.uid || null;
+  if (room && authUid) findMe(room).then(() => maybeStartRoundTimer()).catch(console.error);
+});
 
 function cleanup() {
   for (const unsubscribe of unsubscribers) unsubscribe();
@@ -44,20 +54,16 @@ function cleanup() {
   hostId = null;
   endsAt = null;
   roundState = null;
+  if (roundTimer) roundTimer.textContent = "";
+  currentMode = "free-roam";
+  durationLoaded = false;
   deathCounted = false;
 }
 
-function ownName() {
-  return (nameInput.value.trim() || "Cubey").substring(0, 16);
-}
-
 async function findMe(code) {
-  const snapshot = await get(ref(db, `rooms/${code}/players`));
-  const data = snapshot.val() || {};
-  const name = ownName();
-  const color = colorInput.value;
-  const matches = Object.entries(data).filter(([, p]) => p.name === name && p.color === color);
-  if (matches.length) myId = matches[matches.length - 1][0];
+  if (!authUid) return;
+  const snapshot = await get(ref(db, `rooms/${code}/players/${authUid}`));
+  if (snapshot.exists()) myId = authUid;
 }
 
 function formatTime(ms) {
@@ -65,9 +71,15 @@ function formatTime(ms) {
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
 }
 
+async function maybeStartRoundTimer() {
+  if (!room || currentMode === "free-roam" || !durationLoaded || !myId || myId !== hostId || roundState !== "running" || duration <= 0 || endsAt) return;
+  const end = Date.now() + duration * 1000;
+  await set(ref(db, `rooms/${room}/roundEndsAt`), end);
+}
+
 function renderTimer() {
   if (!roundTimer) return;
-  if (gamemodeSelect.value === "free-roam" || duration === 0) {
+  if (currentMode === "free-roam" || duration === 0) {
     roundTimer.textContent = "";
     return;
   }
@@ -97,24 +109,28 @@ async function countDeath() {
   if (deathCounted) return;
   deathCounted = true;
 
-  if (!room || !myId) {
+  if (!room) {
     singleDeaths++;
     renderScores();
     return;
   }
+  if (!myId) return;
 
   await runTransaction(ref(db, `rooms/${room}/players/${myId}/deaths`), value => (Number(value) || 0) + 1);
-  const snapshot = await get(ref(db, `rooms/${room}/players`));
-  const players = snapshot.val() || {};
-  await Promise.all(Object.keys(players).filter(id => id !== myId).map(id =>
-    runTransaction(ref(db, `rooms/${room}/players/${id}/points`), value => (Number(value) || 0) + 1)
-  ));
+  if (myId === hostId) {
+    const snapshot = await get(ref(db, `rooms/${room}/players`));
+    const players = snapshot.val() || {};
+    await Promise.all(Object.keys(players).filter(id => id !== myId).map(id =>
+      runTransaction(ref(db, `rooms/${room}/players/${id}/points`), value => (Number(value) || 0) + 1)
+    ));
+  }
 }
 
 async function attachRoom(code, created = false) {
   cleanup();
   room = code;
   duration = Number(timeSelect.value) || 0;
+  durationLoaded = false;
   await findMe(code);
 
   if (created) {
@@ -123,11 +139,19 @@ async function attachRoom(code, created = false) {
 
   unsubscribers.push(onValue(ref(db, `rooms/${code}/host`), snap => {
     hostId = snap.val();
+    maybeStartRoundTimer().catch(console.error);
+  }));
+
+  unsubscribers.push(onValue(ref(db, `rooms/${code}/gamemode`), snap => {
+    currentMode = snap.val() || "free-roam";
+    renderTimer();
   }));
 
   unsubscribers.push(onValue(ref(db, `rooms/${code}/roundDuration`), snap => {
-    if (snap.val() !== null) duration = Number(snap.val()) || 0;
+    duration = snap.val() !== null ? (Number(snap.val()) || 0) : (Number(timeSelect.value) || 0);
+    durationLoaded = true;
     renderTimer();
+    maybeStartRoundTimer().catch(console.error);
   }));
 
   unsubscribers.push(onValue(ref(db, `rooms/${code}/roundEndsAt`), snap => {
@@ -137,7 +161,7 @@ async function attachRoom(code, created = false) {
 
   unsubscribers.push(onValue(ref(db, `rooms/${code}/players`), snap => {
     const players = snap.val() || {};
-    if (!myId) findMe(code).catch(console.error);
+    if (!myId) findMe(code).then(() => maybeStartRoundTimer()).catch(console.error);
     renderScores(players);
   }));
 
@@ -146,10 +170,7 @@ async function attachRoom(code, created = false) {
     roundState = snap.val();
     if (roundState !== "running") deathCounted = false;
 
-    if (roundState === "running" && oldState !== "running" && duration > 0 && myId === hostId) {
-      const end = Date.now() + duration * 1000;
-      await set(ref(db, `rooms/${code}/roundEndsAt`), end);
-    }
+    if (roundState === "running" && oldState !== "running") await maybeStartRoundTimer();
     if (roundState === "waiting" && myId === hostId) {
       await remove(ref(db, `rooms/${code}/roundEndsAt`));
     }
@@ -158,7 +179,7 @@ async function attachRoom(code, created = false) {
 }
 
 function detectGame() {
-  if (gameUI.classList.contains("hidden")) {
+  if (gameUI.classList.contains("hidden") || (gameStatus?.textContent || "").startsWith("singleplayer")) {
     if (room) cleanup();
     renderScores();
     return;
@@ -169,17 +190,6 @@ function detectGame() {
     setTimeout(() => attachRoom(code, false).catch(console.error), 150);
   }
 }
-
-createButton.addEventListener("click", () => {
-  const wantedDuration = Number(timeSelect.value) || 0;
-  setTimeout(async () => {
-    const code = roomInput.value.trim().toUpperCase();
-    if (!code) return;
-    await attachRoom(code, true);
-    duration = wantedDuration;
-    await set(ref(db, `rooms/${code}/roundDuration`), wantedDuration);
-  }, 500);
-});
 
 new MutationObserver(detectGame).observe(gameUI, { attributes: true, attributeFilter: ["class"] });
 new MutationObserver(() => {

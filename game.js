@@ -11,6 +11,7 @@ import {
   get,
   runTransaction
 } from "https://www.gstatic.com/firebasejs/12.4.0/firebase-database.js";
+import { getAuth, signInAnonymously, signOut, setPersistence, browserSessionPersistence } from "https://www.gstatic.com/firebasejs/12.4.0/firebase-auth.js";
 
 
 // ========================================
@@ -29,6 +30,15 @@ const firebaseConfig = {
 
 const app = initializeApp(firebaseConfig);
 const db = getDatabase(app);
+const auth = getAuth(app);
+// Each page instance must have its own Firebase UID. Some browsers clone
+// sessionStorage (including the auth marker) when duplicating a tab, so a
+// marker-based approach can still make both tabs share one player identity.
+// Rotate the anonymous identity on every fresh page load, then keep it in
+// session persistence for the lifetime of this tab.
+await setPersistence(auth, browserSessionPersistence);
+if (auth.currentUser) await signOut(auth);
+await signInAnonymously(auth);
 
 
 // ========================================
@@ -39,19 +49,40 @@ const menu = document.querySelector("#menu");
 
 const nameInput = document.querySelector("#player-name");
 const colorInput = document.querySelector("#player-color");
+const cosmeticInput = document.querySelector("#player-cosmetic");
 const gamemodeSelect = document.querySelector("#gamemode");
+const roundTimeSelect = document.querySelector("#round-time");
 
 const singleplayerButton = document.querySelector("#singleplayer");
 const createButton = document.querySelector("#create-room");
 const joinButton = document.querySelector("#join-room");
 
 const roomInput = document.querySelector("#room-code");
+const roomNameInput = document.querySelector("#room-name");
+const ownerControls = document.querySelector("#owner-controls");
+const ownerApproveJoins = document.querySelector("#owner-approve-joins");
+const ownerListPublicly = document.querySelector("#owner-list-publicly");
+const joinRequestsList = document.querySelector("#join-requests");
+const settingsPanel = document.querySelector("#settings-panel");
+const openSettingsButton = document.querySelector("#open-settings");
+const closeSettingsButton = document.querySelector("#close-settings");
+const roomSettingInputs = {
+  playerSize: document.querySelector("#room-player-size"),
+  playerSpeed: document.querySelector("#room-player-speed"),
+  showCoordinates: document.querySelector("#room-show-coordinates"),
+  chatEnabled: document.querySelector("#room-chat-enabled"),
+  dashEnabled: document.querySelector("#room-dash-enabled")
+};
+const publicRoomList = document.querySelector("#public-room-list");
+const refreshRoomsButton = document.querySelector("#refresh-rooms");
+const rerollRoomButton = document.querySelector("#reroll-room");
 const menuStatus = document.querySelector("#menu-status");
 
 const gameUI = document.querySelector("#game-ui");
 const gameStatus = document.querySelector("#game-status");
 const coordinates = document.querySelector("#coordinates");
 const modeStatus = document.querySelector("#mode-status");
+const roundTimerDisplay = document.querySelector("#round-timer");
 
 const startRoundButton = document.querySelector("#start-round");
 const leaveButton = document.querySelector("#leave-game");
@@ -92,7 +123,7 @@ resize();
 // PLAYER
 // ========================================
 
-const playerId = crypto.randomUUID();
+const playerId = auth.currentUser.uid;
 
 const player = {
   x: 0,
@@ -103,11 +134,12 @@ const player = {
 
   name: "Cubey",
   color: "#ffffff",
-
+  cosmetic: "none",
   alive: true
 };
 
 const players = {};
+const visualPlayers = {};
 
 
 // ========================================
@@ -176,15 +208,40 @@ let unsubscribeRoundState = null;
 let unsubscribeCountdown = null;
 let unsubscribeTag = null;
 let unsubscribeHost = null;
+let unsubscribeRoomStatus = null;
+let unsubscribeJoinRequests = null;
+let pendingRequestUnsubscribe = null;
+let roomOwnerUid = null;
+let roomEndedByHost = false;
+let rerollingRoom = false;
 
 let roundState = "running";
 let countdownStartedAt = null;
 
 let tagPlayerId = null;
 let lastTagTime = 0;
+let modeState = {};
+let unsubscribeModeState = null;
+let unsubscribeRoomSettings = null;
+let lastModeAction = 0;
+let lastPotatoCheck = 0;
+let lastHillScore = 0;
+let pvpHealth = 100;
+let pvpCharge = 0;
+let charging = false;
+let roundStartedAt = 0;
+let keybinds = { up: "w", down: "s", left: "a", right: "d", dash: "shift", action: " " };
+const DEFAULT_ROOM_SETTINGS = { playerSize: 40, playerSpeed: 4, showCoordinates: true, chatEnabled: true, dashEnabled: true };
+let roomSettings = { ...DEFAULT_ROOM_SETTINGS };
 
 let lastNetworkSend = 0;
 const NETWORK_INTERVAL = 50;
+let dashReadyAt = 0;
+let lastMoveDirection = { x: 0, y: -1 };
+let forceNetworkSend = false;
+let roomMoveUnsubscribe = null;
+let publicRoomsUnsubscribe = null;
+const ROOM_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
 
 // ========================================
@@ -343,10 +400,8 @@ function spawnHazard() {
 
 function updateSurvival(now) {
   if (
-    currentGamemode !==
-      "survival" ||
-    roundState !==
-      "running" ||
+    !["survival", "tag-survival"].includes(currentGamemode) ||
+    roundState !== "running" ||
     !player.alive
   ) {
     return;
@@ -358,12 +413,8 @@ function updateSurvival(now) {
       survivalStartTime
     ) / 1000;
 
-  const spawnDelay =
-    Math.max(
-      250,
-      900 -
-      seconds * 10
-    );
+  const baseDelay = 900;
+  const spawnDelay = Math.max(180, baseDelay - seconds * 10);
 
   if (
     now -
@@ -491,8 +542,8 @@ async function checkSurvivalRoundEnd() {
   if (
     checkingSurvivalEnd ||
     !multiplayer ||
-    currentGamemode !==
-      "survival" ||
+    !amIHost() ||
+    !["survival", "tag-survival"].includes(currentGamemode) ||
     roundState !==
       "running"
   ) {
@@ -624,7 +675,22 @@ addEventListener(
       return;
     }
 
-
+    if (key === keybinds.dash && !event.repeat && Date.now() >= dashReadyAt && roomSettings.dashEnabled) {
+      let dx = (keys[keybinds.right] || keys.arrowright ? 1 : 0) - (keys[keybinds.left] || keys.arrowleft ? 1 : 0);
+      let dy = (keys[keybinds.down] || keys.arrowdown ? 1 : 0) - (keys[keybinds.up] || keys.arrowup ? 1 : 0);
+      if (dx === 0 && dy === 0) {
+        dx = lastMoveDirection.x;
+        dy = lastMoveDirection.y;
+      }
+      const length = Math.hypot(dx, dy) || 1;
+      const burstDistance = Math.max(72, player.size * 2.4);
+      player.x += (dx / length) * burstDistance;
+      player.y += (dy / length) * burstDistance;
+      addTrail(performance.now());
+      forceNetworkSend = true;
+      dashReadyAt = Date.now() + 15000;
+    }
+    if (key === keybinds.action && currentGamemode === "pvp") { event.preventDefault(); charging = true; }
     keys[key] = true;
   }
 );
@@ -634,9 +700,9 @@ addEventListener(
   "keyup",
 
   event => {
-    keys[
-      event.key.toLowerCase()
-    ] = false;
+    const key = event.key.toLowerCase();
+    keys[key] = false;
+    if (key === keybinds.action) charging = false;
   }
 );
 
@@ -809,8 +875,8 @@ function applyPlayerSettings() {
   player.name =
     getPlayerName();
 
-  player.color =
-    colorInput.value;
+  player.color = colorInput.value;
+  player.cosmetic = cosmeticInput?.value || "none";
 
   currentGamemode =
     gamemodeSelect.value;
@@ -826,6 +892,14 @@ function resetPlayer() {
   player.y = 0;
 
   player.alive = true;
+  player.size = currentGamemode === "tiny" ? 20 : (Number(roomSettings.playerSize) || 40);
+  player.speed = Number(roomSettings.playerSpeed) || 4;
+  player.infected = false;
+  player.points = 0;
+  player.finished = false;
+  player.eliminatedForPotato = false;
+  dashReadyAt = 0;
+  forceNetworkSend = false;
 
   trails.length = 0;
   hazards.length = 0;
@@ -841,6 +915,13 @@ function prepareGamemode() {
   countdownStartedAt = null;
 
   hazards.length = 0;
+
+  player.size = currentGamemode === "tiny" ? 20 : (roomSettings.playerSize || 40);
+  player.speed = roomSettings.playerSpeed || 4;
+  pvpHealth = 100;
+  pvpCharge = 0;
+  charging = false;
+  modeState = {};
 
   if (
     currentGamemode ===
@@ -873,8 +954,7 @@ function prepareGamemode() {
 // ========================================
 
 function generateRoomCode() {
-  const characters =
-    "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  const characters = ROOM_ALPHABET;
 
   let code = "";
 
@@ -902,6 +982,13 @@ function generateRoomCode() {
 
 function startSingleplayer() {
   applyPlayerSettings();
+  roomSettings = { ...DEFAULT_ROOM_SETTINGS };
+  coordinates.classList.remove("hidden");
+  const chatElement = document.querySelector("#chat");
+  if (chatElement) { chatElement.dataset.roomDisabled = "false"; chatElement.classList.remove("hidden"); }
+  ownerControls?.classList.add("hidden");
+  settingsPanel?.classList.add("hidden");
+  if (roundTimerDisplay) roundTimerDisplay.textContent = "";
 
   playing = true;
   paused = false;
@@ -950,7 +1037,7 @@ function startSingleplayer() {
 // MULTIPLAYER
 // ========================================
 
-async function enterRoom(
+async function enterRoomInternal(
   code,
   createdRoom = false
 ) {
@@ -970,11 +1057,12 @@ async function enterRoom(
 
 
   applyPlayerSettings();
+  roomSettings = { ...DEFAULT_ROOM_SETTINGS };
 
   room = cleanedCode;
 
   multiplayer = true;
-  playing = true;
+  playing = false; // Do not run the game loop until Firebase setup succeeds.
   paused = false;
 
   resetPlayer();
@@ -1038,6 +1126,10 @@ async function enterRoom(
     }
 
 
+    if (roomSnapshot.child("status").val() === "ended") {
+      throw new Error("the host has ended this room");
+    }
+
     const mode =
       roomSnapshot
         .child("gamemode")
@@ -1050,10 +1142,42 @@ async function enterRoom(
     }
 
 
-    hostPlayerId =
-      roomSnapshot
-        .child("host")
-        .val();
+    hostPlayerId = roomSnapshot.child("host").val();
+    roomOwnerUid = roomSnapshot.child("ownerUid").val();
+    if (!roomOwnerUid) throw new Error("This room was created with an older version. Create a new room.");
+    const requiresApproval = roomSnapshot.child("approveJoins").val() === true;
+    const alreadyApproved = roomSnapshot.child("players").child(playerId).exists();
+    if (requiresApproval && playerId !== roomOwnerUid && !alreadyApproved) {
+      const requestId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      await set(ref(db, `joinRequests/${room}/${playerId}`), {
+        uid: playerId, name: player.name, color: player.color, cosmetic: player.cosmetic, requestedAt: Date.now(), requestId
+      });
+      const requestedRoom = room;
+      menuStatus.textContent = "join request sent — waiting for the room owner";
+      room = null; multiplayer = false; playing = false;
+      if (pendingRequestUnsubscribe) pendingRequestUnsubscribe();
+      let stopPlayerWatch = null;
+      let stopDecisionWatch = null;
+      const stopPendingWatches = () => {
+        stopPlayerWatch?.(); stopDecisionWatch?.();
+        pendingRequestUnsubscribe = null;
+      };
+      stopPlayerWatch = onValue(ref(db, `rooms/${requestedRoom}/players/${playerId}`), snap => {
+        if (snap.exists()) {
+          stopPendingWatches();
+          menuStatus.textContent = "approved! joining room…";
+          enterRoom(requestedRoom, false);
+        }
+      });
+      stopDecisionWatch = onValue(ref(db, `joinDecisions/${requestedRoom}/${playerId}`), snap => {
+        if (snap.val()?.status === "denied" && snap.val()?.requestId === requestId) {
+          stopPendingWatches();
+          menuStatus.textContent = "the room owner declined your request";
+        }
+      });
+      pendingRequestUnsubscribe = stopPendingWatches;
+      return;
+    }
   }
 
 
@@ -1063,6 +1187,16 @@ async function enterRoom(
       `rooms/${room}/players/${playerId}`
     );
 
+  if (roomMoveUnsubscribe) roomMoveUnsubscribe();
+  roomMoveUnsubscribe = onValue(ref(db, `rooms/${room}/movedTo`), async snap => {
+    const destination = snap.val();
+    if (rerollingRoom) return;
+    if (destination && destination !== room) {
+      await leaveGame();
+      await enterRoom(destination, false);
+    }
+  });
+
 
   await onDisconnect(
     myPlayerRef
@@ -1070,6 +1204,25 @@ async function enterRoom(
 
 
   if (createdRoom) {
+
+    const roomName = (roomNameInput?.value.trim() || `${player.name}'s room`).slice(0, 28);
+    roomOwnerUid = playerId;
+    await set(ref(db, `rooms/${room}`), {
+      ownerUid: playerId,
+      host: playerId,
+      name: roomName,
+      createdAt: Date.now(),
+      approveJoins: false,
+      public: false,
+      status: "active",
+      gamemode: currentGamemode,
+      roundDuration: Number(roundTimeSelect?.value) || 0,
+      roundState: currentGamemode === "free-roam" ? "running" : "waiting",
+      settings: { ...roomSettings },
+      players: {}
+    });
+    onDisconnect(ref(db, `rooms/${room}/status`)).set("ended");
+    onDisconnect(ref(db, `publicRooms/${room}`)).remove();
 
     /*
       CREATOR BECOMES HOST.
@@ -1079,10 +1232,7 @@ async function enterRoom(
       playerId;
 
 
-    await set(
-      hostRef,
-      playerId
-    );
+    await set(hostRef, playerId);
 
 
     /*
@@ -1098,37 +1248,16 @@ async function enterRoom(
     ).remove();
 
 
-    await set(
-      gamemodeRef,
-      currentGamemode
-    );
-
-
-    if (
-      currentGamemode ===
-      "free-roam"
-    ) {
-      await set(
-        roundStateRef,
-        "running"
-      );
-    } else {
-      await set(
-        roundStateRef,
-        "waiting"
-      );
-    }
-
-
-    await remove(
-      countdownRef
-    );
-
-    await remove(
-      tagRef
-    );
+    await remove(countdownRef);
+    await remove(tagRef);
   }
 
+
+  if (playerId === roomOwnerUid) {
+    await onDisconnect(ref(db, `rooms/${room}/status`)).set("ended");
+    await onDisconnect(ref(db, `publicRooms/${room}`)).remove();
+    await onDisconnect(hostRef).remove();
+  }
 
   await set(
     myPlayerRef,
@@ -1142,11 +1271,12 @@ async function enterRoom(
       name:
         player.name,
 
-      color:
-        player.color,
-
-      alive:
-        true
+      color: player.color,
+      cosmetic: player.cosmetic,
+      alive: true,
+      hp: 100,
+      infected: false,
+      points: 0
     }
   );
 
@@ -1166,19 +1296,45 @@ async function enterRoom(
         const data =
           snapshot.val() || {};
 
-        clearRemotePlayers();
-
-        Object.assign(
-          players,
-          data
-        );
+        for (const id in players) delete players[id];
+        Object.assign(players, data);
+        if (data[playerId]) {
+          player.alive = data[playerId].alive !== false;
+          player.infected = data[playerId].infected === true || (currentGamemode === "infection" && modeState.infected === playerId);
+          if (data[playerId].hp != null) pvpHealth = Number(data[playerId].hp) || 0;
+          if (data[playerId].points != null) player.points = Number(data[playerId].points) || 0;
+        }
+        for (const [id, value] of Object.entries(data)) {
+          if (!visualPlayers[id]) visualPlayers[id] = { ...value };
+          else {
+            for (const [key, field] of Object.entries(value)) {
+              if (key !== "x" && key !== "y") visualPlayers[id][key] = field;
+            }
+          }
+        }
+        for (const id of Object.keys(visualPlayers)) if (!data[id]) delete visualPlayers[id];
 
         updateGameStatus();
         updateModeStatus();
 
+        if (multiplayer && amIHost() && roundState === "running" && currentGamemode === "pvp") {
+          const survivors = Object.entries(data).filter(([, p]) => p?.alive !== false && (p?.hp == null || Number(p.hp) > 0));
+          if (Object.keys(data).length > 1 && survivors.length <= 1) set(ref(db, `rooms/${room}/roundState`), "waiting").catch(console.error);
+        }
+        if (multiplayer && amIHost() && roundState === "running" && currentGamemode === "infection") {
+          const ids = Object.keys(data);
+          if (ids.length > 1 && ids.every(id => data[id]?.infected === true)) set(ref(db, `rooms/${room}/roundState`), "waiting").catch(console.error);
+        }
+        if (multiplayer && amIHost() && roundState === "running" && currentGamemode === "speedrun" && Object.values(data).some(p => p?.finished === true)) {
+          set(ref(db, `rooms/${room}/roundState`), "waiting").catch(console.error);
+        }
+        if (multiplayer && amIHost() && roundState === "running" && currentGamemode === "hot-potato") {
+          const ids = Object.keys(data);
+          if (ids.length > 0 && ids.every(id => data[id]?.alive === false)) set(ref(db, `rooms/${room}/roundState`), "waiting").catch(console.error);
+        }
+
         if (
-          currentGamemode ===
-            "survival" &&
+          ["survival", "tag-survival"].includes(currentGamemode) &&
           roundState ===
             "running"
         ) {
@@ -1261,11 +1417,14 @@ async function enterRoom(
           newState;
 
 
-        if (
-          roundState ===
-          "countdown"
-        ) {
+        if (roundState === "countdown") {
           clearKeys();
+          player.alive = true;
+          player.finished = false;
+          player.eliminatedForPotato = false;
+          pvpHealth = 100;
+          deathMenu.classList.add("hidden");
+          if (currentGamemode === "speedrun") { player.x = -900; player.y = -900; resetCamera(); }
         }
 
 
@@ -1274,8 +1433,7 @@ async function enterRoom(
             "running" &&
           roundState ===
             "running" &&
-          currentGamemode ===
-            "survival"
+          ["survival", "tag-survival"].includes(currentGamemode)
         ) {
           beginSurvival();
         }
@@ -1284,8 +1442,7 @@ async function enterRoom(
         if (
           roundState ===
             "waiting" &&
-          currentGamemode ===
-            "survival"
+          ["survival", "tag-survival"].includes(currentGamemode)
         ) {
           prepareSurvival();
         }
@@ -1324,6 +1481,33 @@ async function enterRoom(
     );
 
 
+  if (unsubscribeModeState) unsubscribeModeState();
+  if (unsubscribeRoomSettings) unsubscribeRoomSettings();
+  unsubscribeModeState = onValue(ref(db, `rooms/${room}/modeState`), snap => {
+    modeState = snap.val() || {};
+    if (currentGamemode === "hot-potato") {
+      tagPlayerId = modeState.potatoHolder || null;
+      if (modeState.lastExplodedHolder === playerId && !player.eliminatedForPotato) {
+        player.eliminatedForPotato = true;
+        killPlayer();
+      }
+    }
+    if (currentGamemode === "infection") {
+      tagPlayerId = modeState.infected || null;
+      player.infected = modeState.infected === playerId || players[playerId]?.infected === true;
+      if (player.infected) updateModeStatus();
+    }
+    updateModeStatus();
+  });
+  unsubscribeRoomSettings = onValue(ref(db, `rooms/${room}/settings`), snap => {
+    roomSettings = { ...roomSettings, ...(snap.val() || {}) };
+    player.size = currentGamemode === "tiny" ? 20 : Number(roomSettings.playerSize) || 40;
+    player.speed = Number(roomSettings.playerSpeed) || 4;
+    coordinates.classList.toggle("hidden", roomSettings.showCoordinates === false);
+    const chatElement = document.querySelector("#chat");
+    if (chatElement) { chatElement.dataset.roomDisabled = String(roomSettings.chatEnabled === false); chatElement.classList.toggle("hidden", roomSettings.chatEnabled === false); }
+  });
+
   unsubscribeTag =
     onValue(
       tagRef,
@@ -1337,8 +1521,30 @@ async function enterRoom(
     );
 
 
-  roomInput.value =
-    room;
+  roomOwnerUid = roomOwnerUid || playerId;
+  if (unsubscribeRoomStatus) unsubscribeRoomStatus();
+  unsubscribeRoomStatus = onValue(ref(db, `rooms/${room}/status`), snap => {
+    if (snap.val() === "ended" && playing) {
+      roomEndedByHost = true;
+      playing = false;
+      menuStatus.textContent = "the host left — this game has ended";
+      leaveGame({ hostEnded: true, skipOwnerEnd: true }).then(() => {
+        menuStatus.textContent = "the host left — this game has ended";
+      });
+    }
+  });
+  if (unsubscribeJoinRequests) unsubscribeJoinRequests();
+  if (playerId === roomOwnerUid) {
+    ownerControls?.classList.remove("hidden");
+    ownerApproveJoins.checked = (await get(ref(db, `rooms/${room}/approveJoins`))).val() === true;
+    ownerListPublicly.checked = (await get(ref(db, `rooms/${room}/public`))).val() === true;
+    const savedSettings = (await get(ref(db, `rooms/${room}/settings`))).val() || {};
+    roomSettings = { ...roomSettings, ...savedSettings };
+    syncRoomSettingInputs();
+    unsubscribeJoinRequests = onValue(ref(db, `joinRequests/${room}`), snap => renderJoinRequests(snap.val() || {}));
+  } else { ownerControls?.classList.add("hidden"); }
+
+  roomInput.value = room;
 
 
   menu.classList.add(
@@ -1362,10 +1568,25 @@ async function enterRoom(
   );
 
 
+  // Commit the transition only after the room and all listeners are ready.
+  playing = true;
   updateGameStatus();
   updateCoordinates();
   updateModeStatus();
   updateRoundButton();
+}
+
+// Keep every room-entry path (create, join, reroll, redirect) on the same
+// rollback path. A failed Firebase write must never leave the game running
+// invisibly behind the menu.
+async function enterRoom(code, createdRoom = false) {
+  try {
+    await enterRoomInternal(code, createdRoom);
+  } catch (error) {
+    console.error("Room entry failed:", error);
+    await leaveGame();
+    menuStatus.textContent = `couldn't enter room: ${error?.message || "Firebase error"}`;
+  }
 }
 
 
@@ -1412,14 +1633,13 @@ async function startRound() {
   if (!multiplayer) {
     resetPlayer();
 
-    if (
-      currentGamemode ===
-      "tag"
-    ) {
-      tagPlayerId =
-        playerId;
-    }
-
+    if (["tag", "tag-survival"].includes(currentGamemode)) tagPlayerId = playerId;
+    if (currentGamemode === "hot-potato") { modeState.potatoHolder = playerId; modeState.potatoDeadline = Date.now() + 12000; tagPlayerId = playerId; player.eliminatedForPotato = false; }
+    if (currentGamemode === "infection") { modeState.infected = true; player.infected = true; tagPlayerId = playerId; }
+    if (currentGamemode === "pvp") pvpHealth = 100;
+    if (currentGamemode === "speedrun") { player.x = -900; player.y = -900; }
+    roundStartedAt = Date.now();
+    beginSurvival();
 
     roundState =
       "countdown";
@@ -1491,9 +1711,7 @@ async function startRound() {
     );
 
 
-  if (
-    ids.length === 0
-  ) {
+  if (ids.length === 0 || (["pvp", "hot-potato", "infection", "tag"].includes(currentGamemode) && ids.length < 2 && multiplayer)) {
     await set(
       stateRef,
       "waiting"
@@ -1505,13 +1723,13 @@ async function startRound() {
 
   const updates = {};
 
-  for (
-    const id
-    of ids
-  ) {
-    updates[
-      `${id}/alive`
-    ] = true;
+  for (const id of ids) {
+    updates[`${id}/alive`] = true;
+    updates[`${id}/hp`] = 100;
+    updates[`${id}/infected`] = false;
+    updates[`${id}/points`] = 0;
+    updates[`${id}/finished`] = false;
+    if (currentGamemode === "speedrun") { updates[`${id}/x`] = -900; updates[`${id}/y`] = -900; }
   }
 
 
@@ -1526,10 +1744,7 @@ async function startRound() {
     HOST PICKS ONE RANDOM CONNECTED PLAYER.
   */
 
-  if (
-    currentGamemode ===
-    "tag"
-  ) {
+  if (["tag", "tag-survival"].includes(currentGamemode)) {
     const randomId =
       ids[
         Math.floor(
@@ -1548,6 +1763,16 @@ async function startRound() {
     );
   }
 
+
+  const initialModeState = {};
+  if (currentGamemode === "hot-potato") {
+    initialModeState.potatoHolder = ids[Math.floor(Math.random() * ids.length)];
+    initialModeState.potatoDeadline = Date.now() + 12000;
+    initialModeState.lastExplodedHolder = null;
+  }
+  if (currentGamemode === "infection") initialModeState.infected = ids[Math.floor(Math.random() * ids.length)];
+  if (Object.keys(initialModeState).length) await set(ref(db, `rooms/${room}/modeState`), initialModeState);
+  roundStartedAt = Date.now();
 
   const startedAt =
     Date.now();
@@ -1578,12 +1803,7 @@ let finishingCountdown =
 
 async function updateCountdown() {
   if (
-    (
-      currentGamemode !==
-        "tag" &&
-      currentGamemode !==
-        "survival"
-    ) ||
+    currentGamemode === "free-roam" ||
     roundState !==
       "countdown" ||
     !countdownStartedAt
@@ -1681,15 +1901,10 @@ async function updateCountdown() {
       }
 
     } else {
-      roundState =
-        "running";
+      roundState = "running";
+      roundStartedAt = Date.now();
 
-      if (
-        currentGamemode ===
-        "survival"
-      ) {
-        beginSurvival();
-      }
+      if (["survival", "tag-survival"].includes(currentGamemode)) beginSurvival();
 
       updateRoundButton();
       updateModeStatus();
@@ -1717,84 +1932,179 @@ async function updateCountdown() {
 // ========================================
 
 function updateRoundButton() {
-  /*
-    Free roam NEVER gets one.
-  */
-
-  if (
-    currentGamemode ===
-    "free-roam"
-  ) {
-    startRoundButton.classList.add(
-      "hidden"
-    );
-
+  if (currentGamemode === "free-roam" || roundState !== "waiting" || (multiplayer && !amIHost())) {
+    startRoundButton.classList.add("hidden");
     return;
   }
-
-
-  if (
-    roundState !==
-    "waiting"
-  ) {
-    startRoundButton.classList.add(
-      "hidden"
-    );
-
-    return;
-  }
-
-
-  /*
-    Multiplayer guests cannot see it.
-  */
-
-  if (
-    multiplayer &&
-    !amIHost()
-  ) {
-    startRoundButton.classList.add(
-      "hidden"
-    );
-
-    return;
-  }
-
-
-  if (
-    currentGamemode ===
-    "tag"
-  ) {
-    startRoundButton.textContent =
-      "start tag";
-
-    startRoundButton.classList.remove(
-      "hidden"
-    );
-
-    return;
-  }
-
-
-  if (
-    currentGamemode ===
-    "survival"
-  ) {
-    startRoundButton.textContent =
-      "start survival";
-
-    startRoundButton.classList.remove(
-      "hidden"
-    );
-
-    return;
-  }
-
-
-  startRoundButton.classList.add(
-    "hidden"
-  );
+  const names = {
+    tag: "tag", survival: "survival", "tag-survival": "tag x survival",
+    pvp: "pvp", "hot-potato": "hot potato",
+    infection: "infection", "king-hill": "king of the hill", speedrun: "origin escape", tiny: "tiny cubey"
+  };
+  startRoundButton.textContent = `start ${names[currentGamemode] || currentGamemode}`;
+  startRoundButton.classList.remove("hidden");
 }
+
+
+// ========================================
+// OWNER CONTROLS / JOIN APPROVAL
+// ========================================
+
+async function publishRoomListing() {
+  if (!room || playerId !== roomOwnerUid) return;
+  const info = await get(ref(db, `rooms/${room}`));
+  const data = info.val() || {};
+  await set(ref(db, `publicRooms/${room}`), {
+    name: data.name || `${player.name}'s room`,
+    hostName: player.name, gamemode: data.gamemode || currentGamemode,
+    createdAt: data.createdAt || Date.now()
+  });
+}
+
+function renderJoinRequests(requests) {
+  if (!joinRequestsList) return;
+  const rows = Object.entries(requests);
+  joinRequestsList.innerHTML = rows.length ? rows.map(([uid, req]) =>
+    `<div class="join-request"><span>${String(req?.name || "player").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;", "'":"&#39;"}[c]))}</span><button data-approve="${uid}">approve</button><button data-reject="${uid}">deny</button></div>`
+  ).join("") : "<small>no pending join requests</small>";
+  joinRequestsList.querySelectorAll("[data-approve]").forEach(btn => btn.addEventListener("click", async () => {
+    if (!room || playerId !== roomOwnerUid) return;
+    const uid = btn.dataset.approve;
+    const request = (await get(ref(db, `joinRequests/${room}/${uid}`))).val();
+    if (!request) return;
+    await set(ref(db, `rooms/${room}/players/${uid}`), { x: 0, y: 0, name: request.name || "Cubey", color: request.color || "#ffffff", cosmetic: request.cosmetic || "none", alive: true, hp: 100 });
+    await remove(ref(db, `joinRequests/${room}/${uid}`));
+  }));
+  joinRequestsList.querySelectorAll("[data-reject]").forEach(btn => btn.addEventListener("click", async () => {
+    if (!room || playerId !== roomOwnerUid) return;
+    const request = (await get(ref(db, `joinRequests/${room}/${btn.dataset.reject}`))).val();
+    if (!request) return;
+    await set(ref(db, `joinDecisions/${room}/${btn.dataset.reject}`), { status: "denied", requestId: request.requestId || "" });
+    await remove(ref(db, `joinRequests/${room}/${btn.dataset.reject}`));
+  }));
+}
+
+function syncRoomSettingInputs() {
+  for (const [key, input] of Object.entries(roomSettingInputs)) {
+    if (!input) continue;
+    if (input.type === "checkbox") input.checked = roomSettings[key] !== false;
+    else input.value = roomSettings[key] ?? (key === "playerSize" ? 40 : 4);
+  }
+}
+
+for (const [key, input] of Object.entries(roomSettingInputs)) {
+  input?.addEventListener("change", async () => {
+    if (!room || playerId !== roomOwnerUid) return;
+    const value = input.type === "checkbox" ? input.checked : Number(input.value);
+    roomSettings[key] = value;
+    await set(ref(db, `rooms/${room}/settings/${key}`), value);
+    player.size = currentGamemode === "tiny" ? 20 : (Number(roomSettings.playerSize) || 40);
+    player.speed = Number(roomSettings.playerSpeed) || 4;
+    coordinates.classList.toggle("hidden", roomSettings.showCoordinates === false);
+    const chatElement = document.querySelector("#chat");
+    if (chatElement) { chatElement.dataset.roomDisabled = String(roomSettings.chatEnabled === false); chatElement.classList.toggle("hidden", roomSettings.chatEnabled === false); }
+  });
+}
+
+openSettingsButton?.addEventListener("click", () => settingsPanel?.classList.toggle("hidden"));
+closeSettingsButton?.addEventListener("click", () => settingsPanel?.classList.add("hidden"));
+for (const [action, id] of Object.entries({ up: "bind-up", down: "bind-down", left: "bind-left", right: "bind-right", dash: "bind-dash", action: "bind-action" })) {
+  const input = document.querySelector(`#${id}`);
+  input?.addEventListener("change", () => {
+    const value = input.value.trim().toLowerCase();
+    if (!value) return;
+    keybinds[action] = value === "space" ? " " : value;
+    input.value = value;
+  });
+  input?.addEventListener("keydown", event => event.stopPropagation());
+  input?.addEventListener("keyup", event => event.stopPropagation());
+}
+
+ownerApproveJoins?.addEventListener("change", async () => {
+  if (room && playerId === roomOwnerUid) await set(ref(db, `rooms/${room}/approveJoins`), ownerApproveJoins.checked);
+});
+ownerListPublicly?.addEventListener("change", async () => {
+  if (!room || playerId !== roomOwnerUid) return;
+  await set(ref(db, `rooms/${room}/public`), ownerListPublicly.checked);
+  if (ownerListPublicly.checked) await publishRoomListing();
+  else await remove(ref(db, `publicRooms/${room}`));
+});
+
+// ========================================
+// PUBLIC ROOM DIRECTORY
+// ========================================
+
+function renderPublicRooms(data = {}) {
+  if (!publicRoomList) return;
+  const entries = Object.entries(data).sort((a, b) => (b[1]?.createdAt || 0) - (a[1]?.createdAt || 0));
+  if (!entries.length) {
+    publicRoomList.innerHTML = '<p class="empty-rooms">no public rooms yet. make one!</p>';
+    return;
+  }
+  publicRoomList.innerHTML = entries.map(([code, info]) => {
+    const safeName = String(info?.name || "unnamed room").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+    const safeMode = String(info?.gamemode || "free-roam").replace(/[^a-z-]/g, "");
+    return `<button class="public-room" data-code="${code}"><span><strong>${safeName}</strong><small>${safeMode} · ${String(info?.hostName || "Cubey").replace(/[&<>]/g, "")}</small></span><code>${code}</code></button>`;
+  }).join("");
+  publicRoomList.querySelectorAll("[data-code]").forEach(button => button.addEventListener("click", () => {
+    roomInput.value = button.dataset.code;
+    joinButton.click();
+  }));
+}
+
+function watchPublicRooms() {
+  if (publicRoomsUnsubscribe) publicRoomsUnsubscribe();
+  publicRoomList.innerHTML = '<p class="empty-rooms">loading rooms…</p>';
+  publicRoomsUnsubscribe = onValue(ref(db, "publicRooms"), snap => renderPublicRooms(snap.val() || {}), error => {
+    publicRoomList.innerHTML = '<p class="empty-rooms">could not load rooms — check Firebase rules.</p>';
+    console.error(error);
+  });
+}
+
+refreshRoomsButton?.addEventListener("click", watchPublicRooms);
+watchPublicRooms();
+
+async function rerollRoomCode() {
+  if (!multiplayer || !room || !amIHost()) return;
+  rerollRoomButton.disabled = true;
+  const oldCode = room;
+  const oldRef = ref(db, `rooms/${oldCode}`);
+  rerollingRoom = true;
+  try {
+    const snapshot = await get(oldRef);
+    if (!snapshot.exists()) throw new Error("Room no longer exists");
+    let nextCode = generateRoomCode();
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const occupied = await get(ref(db, `rooms/${nextCode}`));
+      if (!occupied.exists()) break;
+      nextCode = generateRoomCode();
+    }
+    const roomData = snapshot.val();
+    await set(ref(db, `rooms/${nextCode}`), roomData);
+    if (roomData.public === true) {
+      await set(ref(db, `publicRooms/${nextCode}`), {
+        name: roomData.name || `${player.name}'s room`,
+        hostName: player.name,
+        gamemode: roomData.gamemode || currentGamemode,
+        createdAt: Date.now()
+      });
+    }
+    await set(ref(db, `rooms/${oldCode}/movedTo`), nextCode);
+    await remove(ref(db, `publicRooms/${oldCode}`));
+    // Keep a tiny redirect record so connected clients can follow the new code.
+    await set(oldRef, { movedTo: nextCode, ownerUid: playerId });
+    await leaveGame({ preserveRoom: true });
+    await enterRoom(nextCode, false);
+  } catch (error) {
+    console.error(error);
+    menuStatus.textContent = `couldn't reroll code: ${error.message}`;
+  } finally {
+    rerollingRoom = false;
+    rerollRoomButton.disabled = false;
+  }
+}
+
+rerollRoomButton?.addEventListener("click", rerollRoomCode);
 
 
 // ========================================
@@ -1809,27 +2119,49 @@ singleplayerButton.addEventListener(
 
 createButton.addEventListener(
   "click",
+  async () => {
+    if (createButton.disabled) return;
+    createButton.disabled = true;
+    joinButton.disabled = true;
+    singleplayerButton.disabled = true;
+    menuStatus.textContent = "creating your room…";
 
-  () => {
-    const code =
-      generateRoomCode();
+    try {
+      let code = null;
+      for (let attempt = 0; attempt < 30; attempt++) {
+        const candidate = generateRoomCode();
+        const occupied = await get(ref(db, `rooms/${candidate}`));
+        if (!occupied.exists()) {
+          code = candidate;
+          break;
+        }
+      }
 
-    enterRoom(
-      code,
-      true
-    );
+      if (!code) throw new Error("couldn't find an unused room code. try again.");
+      await enterRoom(code, true);
+    } catch (error) {
+      console.error("Room creation failed:", error);
+      menuStatus.textContent = `couldn't create room: ${error?.message || "Firebase error"}`;
+    } finally {
+      createButton.disabled = false;
+      joinButton.disabled = false;
+      singleplayerButton.disabled = false;
+    }
   }
 );
 
 
 joinButton.addEventListener(
   "click",
-
-  () => {
-    enterRoom(
-      roomInput.value,
-      false
-    );
+  async () => {
+    if (joinButton.disabled) return;
+    joinButton.disabled = true;
+    menuStatus.textContent = "joining room…";
+    try {
+      await enterRoom(roomInput.value, false);
+    } finally {
+      joinButton.disabled = false;
+    }
   }
 );
 
@@ -1852,8 +2184,17 @@ roomInput.addEventListener(
 // LEAVE
 // ========================================
 
-async function leaveGame() {
+async function leaveGame(options = {}) {
+  const leavingRoom = room;
+  const wasOwner = multiplayer && room && playerId === roomOwnerUid;
   playing = false;
+  if (wasOwner && !options.skipOwnerEnd && !options.preserveRoom) {
+    try {
+      await set(ref(db, `rooms/${leavingRoom}/status`), "ended");
+      await remove(ref(db, `publicRooms/${leavingRoom}`));
+    } catch (error) { console.error("Could not end hosted room:", error); }
+  }
+  if (roomMoveUnsubscribe) { roomMoveUnsubscribe(); roomMoveUnsubscribe = null; }
   paused = false;
 
   clearKeys();
@@ -1937,6 +2278,18 @@ async function leaveGame() {
   }
 
 
+  if (unsubscribeRoomStatus) { unsubscribeRoomStatus(); unsubscribeRoomStatus = null; }
+  if (unsubscribeModeState) { unsubscribeModeState(); unsubscribeModeState = null; }
+  if (unsubscribeRoomSettings) { unsubscribeRoomSettings(); unsubscribeRoomSettings = null; }
+  if (unsubscribeJoinRequests) { unsubscribeJoinRequests(); unsubscribeJoinRequests = null; }
+  if (pendingRequestUnsubscribe) { pendingRequestUnsubscribe(); pendingRequestUnsubscribe = null; }
+  ownerControls?.classList.add("hidden");
+  settingsPanel?.classList.add("hidden");
+  roomSettings = { ...DEFAULT_ROOM_SETTINGS };
+  coordinates.classList.remove("hidden");
+  const chatElement = document.querySelector("#chat");
+  if (chatElement) { chatElement.dataset.roomDisabled = "false"; chatElement.classList.remove("hidden"); }
+
   if (
     unsubscribeTag
   ) {
@@ -1956,6 +2309,7 @@ async function leaveGame() {
   myPlayerRef = null;
 
   hostPlayerId = null;
+  roomOwnerUid = null;
   tagPlayerId = null;
 
   roundState =
@@ -1974,13 +2328,12 @@ async function leaveGame() {
     "hidden"
   );
 
-  gameUI.classList.add(
-    "hidden"
-  );
+  gameUI.classList.add("hidden");
+  if (roundTimerDisplay) roundTimerDisplay.textContent = "";
+  document.querySelector("#pvp-hud")?.classList.add("hidden");
+  settingsPanel?.classList.add("hidden");
 
-
-  menuStatus.textContent =
-    "";
+  menuStatus.textContent = "";
 }
 
 
@@ -1989,12 +2342,8 @@ async function leaveGame() {
 // ========================================
 
 function clearRemotePlayers() {
-  for (
-    const id
-    in players
-  ) {
-    delete players[id];
-  }
+  for (const id in players) delete players[id];
+  for (const id in visualPlayers) delete visualPlayers[id];
 }
 
 
@@ -2028,14 +2377,9 @@ function gamemodeName(mode) {
     return "tag";
   }
 
-  if (
-    mode ===
-    "survival"
-  ) {
-    return "survival";
-  }
-
-  return mode;
+  if (mode === "survival") return "survival";
+  const labels = { "tag-survival": "tag x survival", pvp: "pvp", "hot-potato": "hot potato", infection: "infection", "king-hill": "king of the hill", speedrun: "origin escape", tiny: "tiny cubey" };
+  return labels[mode] || mode;
 }
 
 
@@ -2052,9 +2396,11 @@ function updateGameStatus() {
 
     gameStatus.textContent =
       `${room} · ${mode} · ${count} player${count === 1 ? "" : "s"}`;
+    rerollRoomButton?.classList.toggle("hidden", !amIHost());
   } else {
     gameStatus.textContent =
       `singleplayer · ${mode}`;
+    rerollRoomButton?.classList.add("hidden");
   }
 }
 
@@ -2109,29 +2455,14 @@ function updateModeStatus() {
   }
 
 
-  if (
-    currentGamemode ===
-    "tag"
-  ) {
-    if (
-      tagPlayerId ===
-      playerId
-    ) {
-      modeStatus.textContent =
-        "YOU'RE IT";
-    } else {
-      modeStatus.textContent =
-        "don't get tagged";
-    }
-
+  if (["tag", "tag-survival"].includes(currentGamemode)) {
+    const tagText = tagPlayerId === playerId ? "YOU'RE IT" : "don't get tagged";
+    modeStatus.textContent = currentGamemode === "tag-survival" ? `${tagText} · stay alive` : tagText;
     return;
   }
 
 
-  if (
-    currentGamemode ===
-    "survival"
-  ) {
+  if (["survival", "tag-survival"].includes(currentGamemode)) {
     if (
       !player.alive
     ) {
@@ -2146,8 +2477,26 @@ function updateModeStatus() {
   }
 
 
-  modeStatus.textContent =
-    "";
+  if (currentGamemode === "pvp") {
+    modeStatus.textContent = `hp: ${pvpHealth}`;
+    document.querySelector("#pvp-hud")?.classList.remove("hidden");
+    const hp = document.querySelector("#pvp-health");
+    if (hp) hp.textContent = `hp: ${pvpHealth}`;
+    const charge = document.querySelector("#charge-green");
+    if (charge) charge.style.width = `${pvpCharge}%`;
+    const chargeLabel = document.querySelector("#charge-label");
+    if (chargeLabel) chargeLabel.textContent = charging ? `charging ${Math.round(pvpCharge)}%` : `hold ${keybinds.action === " " ? "space" : keybinds.action} to charge`;
+  } else {
+    document.querySelector("#pvp-hud")?.classList.add("hidden");
+    if (currentGamemode === "hot-potato") {
+      const seconds = Math.max(0, Math.ceil(((modeState.potatoDeadline || Date.now()) - Date.now()) / 1000));
+      modeStatus.textContent = `${tagPlayerId === playerId ? "YOU HAVE THE POTATO" : "don't get the potato"} · ${seconds}s`;
+    } else if (currentGamemode === "infection") modeStatus.textContent = player.infected ? "INFECTED · spread it" : "stay uninfected";
+    else if (currentGamemode === "king-hill") modeStatus.textContent = `hold the center · ${Number(player.points) || 0} points`;
+    else if (currentGamemode === "speedrun") modeStatus.textContent = player.finished ? "origin reached!" : "reach the origin";
+    else if (currentGamemode === "tiny") modeStatus.textContent = "tiny cubey · don't get stepped on";
+    else modeStatus.textContent = "";
+  }
 }
 
 
@@ -2181,13 +2530,10 @@ function rectanglesTouch(
 
 async function updateTag(now) {
   if (
-    currentGamemode !==
-      "tag" ||
-    roundState !==
-      "running" ||
-    !multiplayer ||
-    tagPlayerId !==
-      playerId
+    !["tag", "tag-survival", "infection", "hot-potato"].includes(currentGamemode) ||
+    roundState !== "running" ||
+    (multiplayer && currentGamemode !== "infection" && tagPlayerId !== playerId) ||
+    (multiplayer && currentGamemode === "infection" && !player.infected)
   ) {
     return;
   }
@@ -2246,30 +2592,71 @@ async function updateTag(now) {
 
 
       try {
-        await runTransaction(
-          ref(
-            db,
-            `rooms/${room}/tagPlayer`
-          ),
-
-          current => {
-            if (
-              current ===
-              playerId
-            ) {
-              return id;
-            }
-
-            return current;
-          }
-        );
-      } catch (error) {
-        console.error(error);
-      }
-
-
+        if (currentGamemode === "infection") {
+          await firebaseUpdate(ref(db, `rooms/${room}/players/${id}`), { infected: true });
+          if (multiplayer) await set(ref(db, `rooms/${room}/modeState/infected`), id);
+          else modeState.infected = true;
+        } else if (currentGamemode === "hot-potato") {
+          await runTransaction(ref(db, `rooms/${room}/modeState/potatoHolder`), current => current === playerId ? id : current);
+        } else {
+          await runTransaction(ref(db, `rooms/${room}/tagPlayer`), current => current === playerId ? id : current);
+        }
+      } catch (error) { console.error(error); }
       break;
     }
+  }
+}
+
+
+// ========================================
+// SPECIAL MODE LOGIC
+// ========================================
+
+function updateSpecialModes(now) {
+  if (roundState !== "running") return;
+  const inCenter = Math.hypot(player.x, player.y) < 150;
+  if (currentGamemode === "hot-potato" && multiplayer && modeState.potatoDeadline && now >= modeState.potatoDeadline && now - lastPotatoCheck > 1000) {
+    lastPotatoCheck = now;
+    runTransaction(ref(db, `rooms/${room}/modeState`), current => {
+      if (!current || Number(current.potatoDeadline) > Date.now()) return current;
+      const candidates = Object.keys(players).filter(id => players[id]?.alive !== false && id !== current.potatoHolder);
+      const nextHolder = candidates.length ? candidates[Math.floor(Math.random() * candidates.length)] : null;
+      return { ...current, lastExplodedHolder: current.potatoHolder, potatoHolder: nextHolder, potatoDeadline: Date.now() + 12000 };
+    }).catch(console.error);
+  }
+  if (currentGamemode === "king-hill" && inCenter && now - lastHillScore > 1000) {
+    lastHillScore = now;
+    player.points = (Number(player.points) || 0) + 1;
+    if (multiplayer && myPlayerRef) firebaseUpdate(myPlayerRef, { points: player.points }).catch(console.error);
+  }
+  if (currentGamemode === "speedrun" && Math.hypot(player.x, player.y) < 80 && !player.finished) {
+    player.finished = true;
+    modeStatus.textContent = "origin reached!";
+    if (multiplayer && myPlayerRef) firebaseUpdate(myPlayerRef, { finished: true }).catch(console.error);
+    if (!multiplayer || amIHost()) {
+      roundState = "waiting";
+      if (multiplayer) set(ref(db, `rooms/${room}/roundState`), "waiting").catch(console.error);
+      updateRoundButton();
+    }
+  }
+  if (currentGamemode === "pvp" && charging) pvpCharge = Math.min(100, pvpCharge + 1.8);
+  if (currentGamemode === "pvp") {
+    const charge = document.querySelector("#charge-green"); if (charge) charge.style.width = `${pvpCharge}%`;
+    const hp = document.querySelector("#pvp-health"); if (hp) hp.textContent = `hp: ${pvpHealth}`;
+  }
+  if (currentGamemode === "pvp" && multiplayer && myPlayerRef && now - lastModeAction > 250) {
+    for (const [id, other] of Object.entries(players)) {
+      if (id === playerId || !other || other.alive === false) continue;
+      if (rectanglesTouch(player.x - 10, player.y - 10, player.size + 20, player.size + 20, other.x, other.y, player.size, player.size) && pvpCharge >= 40) {
+        lastModeAction = now; pvpCharge = 0;
+        runTransaction(ref(db, `rooms/${room}/players/${id}/hp`), hp => Math.max(0, (Number(hp) || 100) - 25)).catch(console.error);
+      }
+    }
+  }
+  if (currentGamemode === "pvp" && multiplayer) {
+    const mine = players[playerId];
+    if (mine && Number.isFinite(mine.hp)) pvpHealth = mine.hp;
+    if (pvpHealth <= 0 && player.alive) killPlayer();
   }
 }
 
@@ -2283,9 +2670,31 @@ function update(now) {
     return;
   }
 
+  if (!multiplayer && roundState !== "running" && roundTimerDisplay) roundTimerDisplay.textContent = "";
 
   updateCountdown();
-
+  if (!multiplayer && currentGamemode !== "free-roam" && roundState === "running") {
+    const duration = Number(roundTimeSelect?.value) || 0;
+    if (duration > 0 && roundStartedAt) {
+      const remaining = Math.max(0, Math.ceil((duration * 1000 - (Date.now() - roundStartedAt)) / 1000));
+      if (roundTimerDisplay) roundTimerDisplay.textContent = `time: ${Math.floor(remaining / 60)}:${String(remaining % 60).padStart(2, "0")}`;
+      if (remaining <= 0) {
+        roundState = "waiting";
+        player.alive = true;
+        deathMenu.classList.add("hidden");
+        updateRoundButton();
+        updateModeStatus();
+      }
+    } else if (roundTimerDisplay) roundTimerDisplay.textContent = "";
+  }
+  if (multiplayer) {
+    for (const [id, target] of Object.entries(players)) {
+      if (id === playerId) continue;
+      if (!visualPlayers[id]) visualPlayers[id] = { ...target };
+      visualPlayers[id].x += ((Number(target.x) || 0) - (Number(visualPlayers[id].x) || 0)) * 0.28;
+      visualPlayers[id].y += ((Number(target.y) || 0) - (Number(visualPlayers[id].y) || 0)) * 0.28;
+    }
+  }
 
   if (
     paused ||
@@ -2317,41 +2726,19 @@ function update(now) {
     player.y;
 
 
-  if (
-    keys.w ||
-    keys.arrowup
-  ) {
-    player.y -=
-      player.speed;
+  const movementSpeed = player.speed;
+
+  if (keys[keybinds.up] || keys.arrowup) player.y -= movementSpeed;
+  if (keys[keybinds.down] || keys.arrowdown) player.y += movementSpeed;
+  if (keys[keybinds.left] || keys.arrowleft) player.x -= movementSpeed;
+  if (keys[keybinds.right] || keys.arrowright) player.x += movementSpeed;
+
+  const directionX = (keys[keybinds.right] || keys.arrowright ? 1 : 0) - (keys[keybinds.left] || keys.arrowleft ? 1 : 0);
+  const directionY = (keys[keybinds.down] || keys.arrowdown ? 1 : 0) - (keys[keybinds.up] || keys.arrowup ? 1 : 0);
+  if (directionX || directionY) {
+    const directionLength = Math.hypot(directionX, directionY);
+    lastMoveDirection = { x: directionX / directionLength, y: directionY / directionLength };
   }
-
-
-  if (
-    keys.s ||
-    keys.arrowdown
-  ) {
-    player.y +=
-      player.speed;
-  }
-
-
-  if (
-    keys.a ||
-    keys.arrowleft
-  ) {
-    player.x -=
-      player.speed;
-  }
-
-
-  if (
-    keys.d ||
-    keys.arrowright
-  ) {
-    player.x +=
-      player.speed;
-  }
-
 
   const moved =
     oldX !== player.x ||
@@ -2366,28 +2753,18 @@ function update(now) {
   updateTrails(now);
   updateCamera();
   updateCoordinates();
+  const dashStatus = document.querySelector("#dash-status");
+  if (dashStatus) dashStatus.textContent = Date.now() >= dashReadyAt ? "dash ready" : `dash: ${Math.ceil((dashReadyAt - Date.now()) / 1000)}s`;
 
-
-  if (
-    currentGamemode ===
-    "survival"
-  ) {
-    updateSurvival(now);
-  }
-
-
-  if (
-    currentGamemode ===
-    "tag"
-  ) {
-    updateTag(now);
-  }
+  if (["survival", "tag-survival"].includes(currentGamemode)) updateSurvival(now);
+  if (["tag", "tag-survival", "infection", "hot-potato"].includes(currentGamemode)) updateTag(now);
+  updateSpecialModes(now);
 
 
   if (
     multiplayer &&
     myPlayerRef &&
-    moved &&
+    (moved || forceNetworkSend) &&
     now -
       lastNetworkSend >=
       NETWORK_INTERVAL
@@ -2405,11 +2782,12 @@ function update(now) {
         name:
           player.name,
 
-        color:
-          player.color,
-
-        alive:
-          player.alive
+        color: player.color,
+        cosmetic: player.cosmetic,
+        alive: player.alive,
+        hp: pvpHealth,
+        infected: !!player.infected,
+        points: Number(player.points) || 0
       }
     ).catch(
       console.error
@@ -2418,6 +2796,7 @@ function update(now) {
 
     lastNetworkSend =
       now;
+    forceNetworkSend = false;
   }
 }
 
@@ -2591,6 +2970,19 @@ function drawOrigin() {
 
   ctx.stroke();
 
+  if (currentGamemode === "king-hill") {
+    ctx.beginPath();
+    ctx.strokeStyle = "#777";
+    ctx.lineWidth = 2;
+    ctx.arc(x, y, 150, 0, Math.PI * 2);
+    ctx.stroke();
+  } else if (currentGamemode === "speedrun") {
+    ctx.beginPath();
+    ctx.strokeStyle = "#aaa";
+    ctx.lineWidth = 3;
+    ctx.arc(x, y, 80, 0, Math.PI * 2);
+    ctx.stroke();
+  }
 
   ctx.fillStyle =
     "#666";
@@ -2682,8 +3074,7 @@ function drawTrails(now) {
 
 function drawHazards() {
   if (
-    currentGamemode !==
-      "survival" ||
+    !["survival", "tag-survival"].includes(currentGamemode) ||
     roundState !==
       "running"
   ) {
@@ -2770,13 +3161,36 @@ function drawCubey(
     "#ffffff";
 
 
-  ctx.fillRect(
-    screenX,
-    screenY,
-    size,
-    size
-  );
-
+  ctx.fillRect(screenX, screenY, size, size);
+  if (cubey.cosmetic === "outline") {
+    ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 2; ctx.strokeRect(screenX - 2, screenY - 2, size + 4, size + 4);
+  } else if (cubey.cosmetic === "crown") {
+    ctx.fillStyle = "#f5d76e"; ctx.beginPath();
+    ctx.moveTo(screenX + size * 0.18, screenY - 4); ctx.lineTo(screenX + size * 0.28, screenY - 15);
+    ctx.lineTo(screenX + size * 0.48, screenY - 6); ctx.lineTo(screenX + size * 0.7, screenY - 15);
+    ctx.lineTo(screenX + size * 0.82, screenY - 4); ctx.closePath(); ctx.fill();
+  } else if (cubey.cosmetic === "checker") {
+    ctx.fillStyle = "rgba(0,0,0,.24)"; ctx.fillRect(screenX, screenY, size / 2, size / 2); ctx.fillRect(screenX + size / 2, screenY + size / 2, size / 2, size / 2);
+  } else if (cubey.cosmetic === "sunglasses") {
+    ctx.fillStyle = "#171717";
+    ctx.fillRect(screenX + size * .12, screenY + size * .28, size * .32, size * .18);
+    ctx.fillRect(screenX + size * .56, screenY + size * .28, size * .32, size * .18);
+    ctx.fillRect(screenX + size * .43, screenY + size * .33, size * .14, size * .06);
+  } else if (cubey.cosmetic === "halo") {
+    ctx.strokeStyle = "#ffe36e"; ctx.lineWidth = Math.max(2, size * .07);
+    ctx.beginPath(); ctx.ellipse(screenX + size / 2, screenY - size * .18, size * .32, size * .11, 0, 0, Math.PI * 2); ctx.stroke();
+  } else if (cubey.cosmetic === "antenna") {
+    ctx.strokeStyle = "#e9e9e9"; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(screenX + size / 2, screenY); ctx.lineTo(screenX + size / 2, screenY - size * .32); ctx.stroke();
+    ctx.fillStyle = "#ff6b8a"; ctx.beginPath(); ctx.arc(screenX + size / 2, screenY - size * .36, size * .1, 0, Math.PI * 2); ctx.fill();
+  } else if (cubey.cosmetic === "bowtie") {
+    ctx.fillStyle = "#ff5c8a"; ctx.beginPath(); ctx.moveTo(screenX + size * .28, screenY + size * .78); ctx.lineTo(screenX + size * .48, screenY + size * .88); ctx.lineTo(screenX + size * .28, screenY + size * .98); ctx.moveTo(screenX + size * .72, screenY + size * .78); ctx.lineTo(screenX + size * .52, screenY + size * .88); ctx.lineTo(screenX + size * .72, screenY + size * .98); ctx.fill();
+  } else if (cubey.cosmetic === "stripes") {
+    ctx.strokeStyle = "rgba(255,255,255,.55)"; ctx.lineWidth = Math.max(2, size * .08);
+    for (let i = 1; i <= 2; i++) { ctx.beginPath(); ctx.moveTo(screenX + size * i / 3, screenY + size * .08); ctx.lineTo(screenX + size * i / 3, screenY + size * .92); ctx.stroke(); }
+  } else if (cubey.cosmetic === "sparkle") {
+    ctx.fillStyle = "#fff2a8"; ctx.font = `${Math.max(12, size * .48)}px Arial`; ctx.textAlign = "center"; ctx.fillText("✦", screenX + size / 2, screenY - size * .12);
+  }
 
   ctx.globalAlpha =
     1;
@@ -2791,8 +3205,7 @@ function drawCubey(
   ctx.textBaseline =
     "bottom";
 
-  ctx.fillStyle =
-    "#ffffff";
+  ctx.fillStyle = cubey.color || "#ffffff";
 
 
   let label =
@@ -2811,8 +3224,7 @@ function drawCubey(
 
 
   if (
-    currentGamemode ===
-      "tag" &&
+    ["tag", "tag-survival"].includes(currentGamemode) &&
     roundState ===
       "running" &&
     id ===
@@ -2823,15 +3235,11 @@ function drawCubey(
   }
 
 
-  if (
-    currentGamemode ===
-      "survival" &&
-    cubey.alive ===
-      false
-  ) {
-    label +=
-      " · dead";
-  }
+  if (["survival", "tag-survival"].includes(currentGamemode) && cubey.alive === false) label += " · dead";
+  if (currentGamemode === "infection" && cubey.infected) label += " · infected";
+  if (currentGamemode === "hot-potato" && id === tagPlayerId) label += " · POTATO";
+  if (currentGamemode === "pvp" && Number.isFinite(cubey.hp)) label += ` · ${cubey.hp}hp`;
+  if (currentGamemode === "speedrun" && cubey.finished) label += " · FINISHED";
 
 
   ctx.fillText(
@@ -2888,29 +3296,14 @@ function draw(now) {
 
 
   if (multiplayer) {
-    for (
-      const id
-      in players
-    ) {
-      drawCubey(
-        players[id],
-        id,
-        id === playerId
-      );
+    for (const id in players) {
+      if (id === playerId) {
+        drawCubey(player, id, true);
+      } else {
+        drawCubey(visualPlayers[id] || players[id], id, false);
+      }
     }
-
-
-    if (
-      !players[
-        playerId
-      ]
-    ) {
-      drawCubey(
-        player,
-        playerId,
-        true
-      );
-    }
+    if (!players[playerId]) drawCubey(player, playerId, true);
 
   } else {
 

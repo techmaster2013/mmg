@@ -4,9 +4,8 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
 
-  <title>mmg   🧊</title>
+  <title>mmg 🧊</title>
 
-  <link rel="icon" href="favicon.ico">
   <link rel="stylesheet" href="style.css">
 </head>
 
@@ -14,16 +13,32 @@
 
   <div id="menu">
     <h1>🧊 miscellaneous multiplayer game 🧊</h1>
-    <p id="version">v0.whtevr-tf</p>
+    <p id="version">v1.whtevr-tf</p>
 
     <div class="option">
-      <label for="player-name">username</label>
+      <label for="player-name">name</label>
       <input id="player-name" type="text" maxlength="16" placeholder="we luv cubey!" autocomplete="off">
     </div>
 
     <div class="option">
-      <label for="player-color">cubey's color</label>
+      <label for="player-color">color</label>
       <input id="player-color" type="color" value="#ffffff">
+    </div>
+
+    <div class="option">
+      <label for="player-cosmetic">cosmetic</label>
+      <select id="player-cosmetic">
+        <option value="none">none</option>
+        <option value="outline">outline</option>
+        <option value="crown">crown</option>
+        <option value="checker">checker</option>
+        <option value="sunglasses">sunglasses</option>
+        <option value="halo">halo</option>
+        <option value="antenna">antenna</option>
+        <option value="bowtie">bowtie</option>
+        <option value="stripes">stripes</option>
+        <option value="sparkle">sparkle</option>
+      </select>
     </div>
 
     <div class="option">
@@ -35,7 +50,6 @@
         <option value="tag-survival">tag x survival</option>
         <option value="pvp">pvp</option>
         <option value="hot-potato">hot potato</option>
-        <option value="meteor-shower">meteor shower</option>
         <option value="infection">infection</option>
         <option value="king-hill">king of the hill</option>
         <option value="speedrun">origin escape</option>
@@ -54,10 +68,19 @@
       </select>
     </div>
 
+    <div class="option">
+      <label for="room-name">room name</label>
+      <input id="room-name" type="text" maxlength="28" placeholder="cubey's clubhouse">
+    </div>
     <hr>
 
     <button id="singleplayer" title="guess u got no friends..">singleplayer</button>
     <button id="create-room">create room</button>
+
+    <section id="public-rooms">
+      <div class="public-rooms-heading"><strong>public rooms</strong><button id="refresh-rooms" type="button">refresh</button></div>
+      <div id="public-room-list"><p class="empty-rooms">loading rooms…</p></div>
+    </section>
 
     <div id="join-section">
       <input id="room-code" type="text" maxlength="4" placeholder="enter room code" autocomplete="off">
@@ -74,13 +97,38 @@
       <span id="mode-status"></span>
       <span id="round-timer"></span>
       <span id="score-status"></span>
+      <span id="dash-status">dash ready</span>
     </div>
 
     <div id="game-buttons">
       <button id="start-round" class="hidden">start</button>
+      <button id="reroll-room" class="hidden">reroll code</button>
+      <button id="open-settings" type="button">settings</button>
       <button id="leave-game">leave</button>
     </div>
   </div>
+
+  <section id="settings-panel" class="hidden">
+    <div class="panel-heading"><strong>settings</strong><button id="close-settings" type="button">close</button></div>
+    <label>move up <input id="bind-up" maxlength="1" value="w"></label>
+    <label>move down <input id="bind-down" maxlength="1" value="s"></label>
+    <label>move left <input id="bind-left" maxlength="1" value="a"></label>
+    <label>move right <input id="bind-right" maxlength="1" value="d"></label>
+    <label>dash <input id="bind-dash" maxlength="8" value="shift"></label>
+    <label>action <input id="bind-action" maxlength="8" value="space"></label>
+  </section>
+
+  <section id="owner-controls" class="hidden">
+    <strong>room settings</strong>
+    <label><input id="owner-approve-joins" type="checkbox"> approve joins</label>
+    <label><input id="owner-list-publicly" type="checkbox"> public listing</label>
+    <label>cube size <input id="room-player-size" type="range" min="20" max="64" value="40"></label>
+    <label>movement speed <input id="room-player-speed" type="range" min="2" max="8" step="0.5" value="4"></label>
+    <label><input id="room-show-coordinates" type="checkbox" checked> show coordinates</label>
+    <label><input id="room-chat-enabled" type="checkbox" checked> enable chat</label>
+    <label><input id="room-dash-enabled" type="checkbox" checked> allow dash</label>
+    <div id="join-requests"></div>
+  </section>
 
   <div id="pvp-hud" class="hidden">
     <div id="pvp-health">hp: 100</div>
@@ -89,6 +137,7 @@
   </div>
 
   <div id="chat" class="hidden">
+    <div id="chat-heading"><strong>chat</strong><button id="hide-chat" type="button" aria-label="hide chat">hide</button></div>
     <div id="chat-log"></div>
     <form id="chat-form">
       <input id="chat-input" maxlength="240" autocomplete="off" placeholder="say something dumb">
@@ -116,7 +165,7 @@
 
   <div id="death-menu" class="overlay hidden">
     <div class="overlay-box">
-      <h2>cubey died 💀</h2>
+      <h2>cubey died :(</h2>
       <p id="death-status">waiting for the round...</p>
       <button id="death-exit">exit</button>
     </div>

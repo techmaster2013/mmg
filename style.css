@@ -60,3 +60,45 @@ hr { margin: 18px 0; border: 0; border-top: 1px solid #444; }
 .overlay-box p { margin: 0 0 12px; color: #999; font-size: 13px; }
 .overlay-box button { display: block; width: 100%; margin-top: 8px; }
 canvas { display: block; width: 100%; height: 100%; }
+
+
+/* v1 public room directory */
+#public-rooms { margin-top: 14px; border: 1px solid #3d3d3d; border-radius: 5px; overflow: hidden; }
+.public-rooms-heading { display:flex; align-items:center; justify-content:space-between; padding:8px 9px; background:#242424; font-size:13px; }
+.public-rooms-heading button { padding:4px 8px; font-size:11px; }
+#public-room-list { max-height:150px; overflow-y:auto; }
+.public-room { display:flex; align-items:center; justify-content:space-between; width:100%; padding:8px 10px; border:0; border-top:1px solid #363636; border-radius:0; text-align:left; background:#1c1c1c; }
+.public-room:hover { background:#303030; }
+.public-room span { display:flex; flex-direction:column; gap:3px; min-width:0; }
+.public-room strong { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:12px; font-weight:500; }
+.public-room small,.empty-rooms { color:#999; font-size:11px; }
+.public-room code { color:#bbb; font-size:12px; }
+.empty-rooms { margin:0; padding:12px 10px; text-align:center; }
+#chat-heading { display:flex; align-items:center; justify-content:space-between; padding:5px 8px; border-bottom:1px solid #444; font-size:12px; }
+#chat-heading button { padding:3px 7px; font-size:11px; }
+#chat.collapsed #chat-log,#chat.collapsed #chat-form { display:none; }
+
+
+/* Room ownership controls */
+.room-option { display:flex; align-items:center; gap:8px; margin:8px 0; }
+#owner-controls { position:fixed; right:16px; top:88px; z-index:20; max-width:320px; padding:12px; background:rgba(20,20,24,.94); border:1px solid #555; border-radius:8px; color:#fff; }
+#owner-controls label { display:block; margin:6px 0; }
+.join-request { display:flex; align-items:center; gap:8px; justify-content:space-between; margin-top:8px; }
+.join-request span { overflow:hidden; text-overflow:ellipsis; }
+.join-request button { padding:6px 10px; }
+
+
+/* Settings and mode HUD */
+#settings-panel { position:fixed; right:16px; top:16px; z-index:24; width:250px; padding:12px; background:#1c1c1c; border:1px solid #555; border-radius:6px; }
+.panel-heading { display:flex; align-items:center; justify-content:space-between; margin-bottom:8px; }
+#settings-panel label,#owner-controls label { display:flex; align-items:center; justify-content:space-between; gap:8px; margin:8px 0; font-size:12px; }
+#settings-panel input { width:76px; text-align:center; }
+#owner-controls input[type="range"] { width:110px; }
+#owner-controls { width:290px; box-sizing:border-box; max-height:75vh; overflow:auto; }
+#dash-status { color:#aaa; font:11px monospace; }
+#pvp-hud { position:fixed; top:14px; right:14px; z-index:12; width:190px; padding:10px; background:#1c1c1c; border:1px solid #444; border-radius:5px; font-size:12px; }
+#charge-track { height:8px; margin-top:8px; background:#333; position:relative; overflow:hidden; }
+#charge-green { width:0%; height:100%; background:#ddd; }
+#charge-label { margin-top:5px; color:#aaa; }
+
+#menu { max-height: 90vh; overflow-y: auto; }
